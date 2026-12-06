@@ -8,6 +8,7 @@ import torch
 import torch._dynamo
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.func import functional_call, vmap
 
 
 class Modality(IntEnum):
@@ -92,9 +93,11 @@ class EmaRms(nn.Module):
         self.register_buffer("sq_ema", torch.tensor(1.0))
 
     @torch.no_grad()
-    def update(self, x: torch.Tensor) -> None:
-        v = float(x.detach().float().item())
-        self.sq_ema.mul_(self.decay).add_((1.0 - self.decay) * v * v)
+    def update(self, x: torch.Tensor, enabled: Optional[torch.Tensor] = None) -> None:
+        # On device, no host sync. enabled (bool tensor): skip the update where False.
+        v = x.detach().float().to(self.sq_ema.device)
+        new = self.sq_ema * self.decay + (1.0 - self.decay) * v * v
+        self.sq_ema.copy_(new if enabled is None else torch.where(enabled, new, self.sq_ema))
 
     def normalize(self, x: torch.Tensor) -> torch.Tensor:
         return x / self.sq_ema.sqrt().clamp_min(1e-8)
@@ -169,7 +172,6 @@ class RotaryEmbedding(nn.Module):
         self._sin_cached = None
         self._cache_device = None  # torch.device
 
-    @torch._dynamo.disable
     def compute_cos_sin(self, seq_len: int, *, device, dtype, offset: int = 0):
         """Uncached get_cos_sin: plain tensor ops, so a compiled graph needs no break."""
         t = torch.arange(offset, offset + seq_len, device=device, dtype=torch.float32)
@@ -177,6 +179,7 @@ class RotaryEmbedding(nn.Module):
         emb = torch.cat([freqs, freqs], dim=-1)
         return emb.cos().to(dtype=dtype), emb.sin().to(dtype=dtype)
 
+    @torch._dynamo.disable
     def get_cos_sin(self, seq_len: int, *, device, dtype, offset: int = 0):
         needed = seq_len + offset
         need_new = (
@@ -257,6 +260,9 @@ class MultiheadSelfAttention(nn.Module):
 
         # numeric stability for normalize
         self.qk_eps = 1e-6
+        # Explicit (matmul + softmax) attention instead of SDPA. Set on RecurrentHierarchy's units: their
+        # sequences are short (S tokens) and run under vmap, where SDPA's efficient kernel fails in backward.
+        self.explicit = False
 
     def forward(
         self,
@@ -310,6 +316,11 @@ class MultiheadSelfAttention(nn.Module):
             # this shape; elementwise ops fuse under compile. Same math.
             w = (q.unsqueeze(-2) * k.unsqueeze(-3)).sum(-1).float() / math.sqrt(self.head_dim)
             y = (w.softmax(-1).to(v.dtype).unsqueeze(-1) * v.unsqueeze(-3)).sum(-2)
+        elif self.explicit and drop == 0.0 and not is_causal:
+            w = (q @ k.transpose(-2, -1)).float() / math.sqrt(self.head_dim)  # SDPA's math, same scaling
+            if attn_mask is not None:
+                w = w + attn_mask
+            y = w.softmax(-1).to(v.dtype) @ v
         else:
             y = F.scaled_dot_product_attention(
                 q, k, v,
@@ -380,7 +391,7 @@ class SpaceSelfAttentionModality(nn.Module):
     def forward(self, x_btSd: torch.Tensor) -> torch.Tensor:
         B, T, S, D = x_btSd.shape
         x = x_btSd.reshape(B * T, S, D)
-        mask = self.attn_mask.expand(B * T, 1, S, S)
+        mask = self.attn_mask  # (1,1,S,S): broadcasts over the batch (an expanded batch dim breaks SDPA under vmap)
         y = self.attn(x, attn_mask=mask, is_causal=False)
         return y.reshape(B, T, S, D)
 
@@ -909,7 +920,9 @@ class RecurrentHierarchy(nn.Module):
     writes (S_n^t, λ_n^t): the next state (RMS-normalized) and the upward signal.
     Every unit layer runs space attention within each block and attention across
     the two blocks at the same slot, so slot i of the state meets slot i of its
-    input. Time is only the recurrence: cost per frame is constant.
+    input. Time is only the recurrence: cost per frame is constant. The scan runs as a
+    wavefront (_scan): level n handles frame k-n at step k, so the levels of one step are
+    independent and run as one batched (vmap) call.
 
     The head is the per-frame denoiser: it reads (x_t, S_N^{t-1}), the frame and
     the top state from before the frame, with cross-block attention every other
@@ -948,6 +961,9 @@ class RecurrentHierarchy(nn.Module):
         self.cond_slice = slice(cidx[0], cidx[-1] + 1)
         u_mlp = float(mlp_ratio if unit_mlp_ratio is None else unit_mlp_ratio)
         self.units = nn.ModuleList([self._stack(ids, int(unit_layers), u_mlp, 1) for _ in range(self.n_levels)])
+        for m in self.units.modules():
+            if isinstance(m, MultiheadSelfAttention):
+                m.explicit = True
         self.head = self._stack(ids, int(head_layers), float(mlp_ratio), 2)
         self.state_norms = nn.ModuleList([RMSNorm(self.d_model) for _ in range(self.n_levels)])
         self.aux_pred = nn.ModuleList([MLP(self.d_model, 1.0) for _ in range(self.n_levels)])  # training only
@@ -955,7 +971,7 @@ class RecurrentHierarchy(nn.Module):
         self.aux_levels: Optional[torch.Tensor] = None
         # What the scan calls: the stacks, or compiled wrappers (compile_stacks). A dict,
         # so the wrappers are not registered as submodules and the state dict keeps its keys.
-        self._run = {"units": list(self.units), "head": self.head, "scan": self._scan_step}
+        self._run = {"units": list(self.units), "head": self.head, "scan": self._scan_step, "wave": self._wave_step}
 
     def _stack(self, ids: torch.Tensor, depth: int, mlp_ratio: float, time_every: int) -> BlockCausalTransformer:
         # The "time" axis holds the stacked input blocks (non-causal); real time is the recurrence.
@@ -965,17 +981,19 @@ class RecurrentHierarchy(nn.Module):
             latents_only_time=False, time_causal=False,
         )
 
-    def compile_stacks(self) -> None:
-        """torch.compile the units, the head and one scan step (same math; the scan is launch-bound)."""
+    def compile_stacks(self, cudagraphs: bool = False) -> None:
+        """torch.compile the units, the head, one chained scan step (denoise path) and one wavefront step (same math; the scan is launch-bound)."""
         cfg = torch._dynamo.config
         for name in ("recompile_limit", "cache_size_limit"):  # new name, old alias
             if hasattr(cfg, name):
                 setattr(cfg, name, max(getattr(cfg, name), 64))
         self._run = {"units": [torch.compile(u) for u in self.units], "head": torch.compile(self.head)}
-        # ponytail: no CUDA graphs. mode="reduce-overhead" on the scan step stalls in training (torch 2.8): T graph
-        # calls per forward before one backward miss cudagraph trees' fast path ("pending, uninvoked backwards").
-        # Upgrade path: capture the whole train step as one graph.
         self._run["scan"] = torch.compile(self._scan_step)
+        # dynamic=False: one graph per batch shape (main, bootstrap, eval). Dynamic shapes break vmap
+        # ("Cannot call sizes() on tensor with symbolic sizes"). cudagraphs: CUDA graphs on the wave step (same
+        # grads, bit for bit); -24% step time at 2 x 192 frames, no gain at 16 x 48. The trainer then marks each
+        # step (torch.compiler.cudagraph_mark_step_begin).
+        self._run["wave"] = torch.compile(self._wave_step, dynamic=False, mode="reduce-overhead" if cudagraphs else None)
 
     def _unit(self, i: int, s_in: torch.Tensor, lam_in: torch.Tensor):
         """Unit i on (S^{t-1}, λ^t) for a batch of frames: (S^t, λ_i^t)."""
@@ -989,6 +1007,57 @@ class RecurrentHierarchy(nn.Module):
             new_s.append(s)
             lams.append(lam)
         return new_s, lams
+
+    def _stacked_params(self):
+        """Each unit's (and state norm's) parameters stacked along a level axis, once per forward, so a
+        wavefront step runs all levels as one batched op (vmap). Gradients flow back through the stack."""
+        P = {n: torch.stack([dict(u.named_parameters())[n] for u in self.units]) for n, _ in self.units[0].named_parameters()}
+        dev = P[next(iter(P))].device.type
+        if torch.is_autocast_enabled(dev):  # cast the weight matrices once, not on every step (a stack is not
+            dt = torch.get_autocast_dtype(dev)  # a leaf, so autocast's per-region cast cache would miss it)
+            P = {n: v.to(dt) if v.dim() == 3 else v for n, v in P.items()}
+        Pn = {n: torch.stack([dict(m.named_parameters())[n] for m in self.state_norms]) for n, _ in self.state_norms[0].named_parameters()}
+        return P, Pn
+
+    def _wave_step(self, states: List[torch.Tensor], ins: List[torch.Tensor], P: dict, Pn: dict):
+        """Every level on its own input at once: the levels are independent within a wavefront step."""
+        # Buffers (masks, RoPE) are the same in every unit, but enter vmap batched: an unbatched attention mask
+        # trips SDPA's batching rule on CUDA ("attn_bias: wrong shape").
+        N = self.n_levels
+        buf = {n: b.unsqueeze(0).expand(N, *b.shape) for n, b in self.units[0].named_buffers()}
+
+        def one(p, b, pn, s, lam):
+            y = functional_call(self.units[0], (p, b), (torch.stack([s, lam], dim=1),))
+            return functional_call(self.state_norms[0], pn, (y[:, 0],)), y[:, 1]
+
+        s, lam = vmap(one, randomness="different")(P, buf, Pn, torch.stack(states), torch.stack(ins))
+        return list(s.unbind(0)), list(lam.unbind(0))
+
+    def _scan(self, x: torch.Tensor, states: List[torch.Tensor]):
+        """The scan as a wavefront: step k runs level n on frame k-n. Level n at frame t needs only
+        S_n^{t-1} and λ_{n-1}^t, both written at step k-1, so T+N-1 steps of independent levels
+        replace T*N chained unit calls. Same math as looping _scan_step over frames."""
+        B, T, S, D = x.shape
+        N = self.n_levels
+        states = list(states)
+        ss = [[None] * N for _ in range(T)]    # ss[t][n] = S_n^t
+        lams = [[None] * N for _ in range(T)]  # lams[t][n] = λ_n^t
+        lam_prev = [None] * N                  # λ each level wrote at the previous step
+        P, Pn = self._stacked_params() if T >= N else (None, None)
+        for k in range(T + N - 1):
+            ins = [x[:, k] if k < T else None] + lam_prev[:-1]
+            act = [n for n in range(N) if 0 <= k - n < T]
+            if len(act) == N:
+                new_s, new_l = self._run["wave"](states, ins, P, Pn)
+            else:  # ramp-up / ramp-down: only the active levels
+                new_s, new_l = [None] * N, [None] * N
+                for n in act:
+                    new_s[n], new_l[n] = self._unit(n, states[n], ins[n])
+            for n in act:
+                states[n] = ss[k - n][n] = new_s[n]
+                lams[k - n][n] = new_l[n]
+            lam_prev = new_l
+        return states, ss, lams
 
     def _head_out(self, tok: torch.Tensor, s_top: torch.Tensor) -> torch.Tensor:
         return self._run["head"](torch.stack([tok, s_top], dim=1))[:, 0]
@@ -1014,24 +1083,20 @@ class RecurrentHierarchy(nn.Module):
         self.aux_loss = per.mean(0)
 
     def forward(self, x: torch.Tensor, kv_cache: Optional[List[torch.Tensor]] = None,
-                return_kv_cache: bool = False):
+                return_kv_cache: bool = False, agent: bool = True):
         B, T, S, _ = x.shape
         assert S == self.S
         self.aux_loss = self.aux_levels = None
         if kv_cache is not None and not return_kv_cache:  # denoise step: the carried states stay put
             assert T == 1, "denoise step takes one frame"
             h = self._head_out(x[:, 0], kv_cache[-1])
-            if self.agent_slice is not None:  # the BC / reward heads read λ_N of this frame
+            if self.agent_slice is not None and agent:  # the BC / reward heads read λ_N of this frame
+                # (agent=False: the caller drops the agent slots, so skip this frame's scan)
                 h = self._mix(h, self._scan_step(kv_cache, x[:, 0])[1][-1])
             return h.unsqueeze(1)
-        states = list(kv_cache) if kv_cache is not None else [x.new_zeros(B, S, self.d_model)] * self.n_levels
-        init = states
-        ss, lams, prev = [], [], []
-        for t in range(T):  # only the (small) units recur
-            prev.append(states[-1])  # what frame t's head reads
-            states, lam = self._run["scan"](states, x[:, t])
-            ss.append(states)
-            lams.append(lam)
+        init = list(kv_cache) if kv_cache is not None else [x.new_zeros(B, S, self.d_model)] * self.n_levels
+        states, ss, lams = self._scan(x, init)  # only the (small) units recur
+        prev = [init[-1]] + [s[-1] for s in ss[:-1]]  # what frame t's head reads: S_N^{t-1}
         # The head reads only states the scan already wrote, so it runs once on all frames.
         lam_top = torch.stack([l[-1] for l in lams], 1).flatten(0, 1)
         y = self._mix(self._head_out(x.flatten(0, 1), torch.stack(prev, 1).flatten(0, 1)), lam_top).view(B, T, S, -1)
@@ -1152,6 +1217,7 @@ class Dynamics(nn.Module):
         lang_emb: Optional[torch.Tensor] = None,  # (B,lang_dim) task embedding
         kv_cache: Optional[List[Optional[Tuple[torch.Tensor, torch.Tensor]]]] = None,
         return_kv_cache: bool = False,
+        agent: bool = True,  # recurrent denoise step: False skips the scan that fills the agent slots (h_t unused)
     ):
         B, T = packed_enc_tokens.shape[:2]
 
@@ -1190,7 +1256,7 @@ class Dynamics(nn.Module):
             # (the attention stack ignores it and prefills from the given tokens).
             x, new_cache = self.transformer(tokens, kv_cache=kv_cache, return_kv_cache=True)
         elif kv_cache is not None:
-            x = self.transformer(tokens, kv_cache=kv_cache)
+            x = self.transformer(tokens, kv_cache=kv_cache, **({"agent": agent} if self.arch == "recurrent" else {}))
         else:
             x = self.transformer(tokens)
 

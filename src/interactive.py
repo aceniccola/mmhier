@@ -253,6 +253,7 @@ def sample_one_timestep_packed(
                     agent_tokens=None,
                     lang_emb=lang_emb,
                     kv_cache=kv_cache,
+                    agent=return_h and i == K - 1,  # only the last step's h is kept
                 )
             else:
                 # Full sequence mode (no cache or t == 0)

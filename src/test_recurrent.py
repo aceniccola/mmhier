@@ -61,3 +61,39 @@ hier.aux_loss.mean().backward()
 assert all(p.grad is None or p.grad.abs().sum() == 0 for p in hier.head.parameters()), "local loss leaked into the head"
 assert all(p.grad is not None for p in hier.units[2].parameters() if p.dim() > 1)
 print("recurrent ok")
+
+# The wavefront scan = the frame-by-frame chain (outputs, carried states, local loss, gradients).
+def chain(x, init):
+    states, ss, lams = list(init), [], []
+    for t in range(x.shape[1]):
+        states, lam = hier._scan_step(states, x[:, t])
+        ss.append(states)
+        lams.append(lam)
+    return states, ss, lams
+
+runs = []
+for scan in (hier._scan, chain):
+    hier._scan = scan
+    dyn.zero_grad()
+    y, _, c = dyn(act, step, sig, z, return_kv_cache=True)
+    (y.pow(2).mean() + hier.aux_loss.mean()).backward()
+    runs.append((y, c, hier.aux_loss, [p.grad.clone() for p in dyn.parameters() if p.grad is not None]))
+del hier._scan
+(ya, ca, la, ga), (yb, cb, lb, gb) = runs
+assert torch.allclose(ya, yb, atol=1e-5) and torch.allclose(la, lb, atol=1e-5)
+assert all(torch.allclose(a, b, atol=1e-5) for a, b in zip(ca, cb))
+assert len(ga) == len(gb) and all(torch.allclose(a, b, atol=1e-4, rtol=1e-4) for a, b in zip(ga, gb))
+print("wavefront ok")
+
+# agent=False on a denoise step: same frame output, the scan for the agent slots skipped.
+with torch.no_grad():
+    _, _, cache = dyn(act[:, :-1], step[:, :-1], sig[:, :-1], z[:, :-1], return_kv_cache=True)
+    ya = dyn(act[:, -1:], step[:, -1:], sig[:, -1:], z[:, -1:], kv_cache=cache)[0]
+    yb = dyn(act[:, -1:], step[:, -1:], sig[:, -1:], z[:, -1:], kv_cache=cache, agent=False)[0]
+assert torch.equal(ya, yb)
+tf = Dynamics(d_model=32, d_bottleneck=8, d_spatial=16, n_spatial=4, n_register=1, n_agent=1, n_heads=4, depth=2,
+              k_max=8, time_every=1, arch="transformer")
+with torch.no_grad():  # the flag is ignored by the transformer
+    _, _, c = tf(act[:, :-1], step[:, :-1], sig[:, :-1], z[:, :-1], return_kv_cache=True)
+    tf(act[:, -1:], step[:, -1:], sig[:, -1:], z[:, -1:], kv_cache=c, agent=False)
+print("agent flag ok")

@@ -474,15 +474,18 @@ def dynamics_pretrain_loss(
     else:
         loss_flow_normed = loss_flow
 
-    if rms_rew is not None and float(loss_rew.item()) > 0.0:
-        rms_rew.update(loss_rew)
-        loss_rew_normed = rms_rew.normalize(loss_rew)
+    # A zero loss (no reward / BC term this batch) leaves its normalizer alone; tensor ops, no host sync.
+    if rms_rew is not None:
+        on = loss_rew.detach() > 0.0
+        rms_rew.update(loss_rew, enabled=on)
+        loss_rew_normed = torch.where(on, rms_rew.normalize(loss_rew), loss_rew)
     else:
         loss_rew_normed = loss_rew
 
-    if rms_bc is not None and float(loss_bc.item()) > 0.0:
-        rms_bc.update(loss_bc)
-        loss_bc_normed = rms_bc.normalize(loss_bc)
+    if rms_bc is not None:
+        on = loss_bc.detach() > 0.0
+        rms_bc.update(loss_bc, enabled=on)
+        loss_bc_normed = torch.where(on, rms_bc.normalize(loss_bc), loss_bc)
     else:
         loss_bc_normed = loss_bc
 
@@ -659,6 +662,7 @@ def sample_one_timestep_packed(
                     agent_tokens=None,
                     lang_emb=lang_emb,
                     kv_cache=kv_cache,
+                    agent=False,
                 )
             else:
                 # Full-sequence (no-cache / t==0) path.
@@ -1306,8 +1310,11 @@ def train(args):
         head_layers=args.head_layers,
         unit_mlp_ratio=args.unit_mlp_ratio,
     ).to(device)
+    # The frozen encoder runs on every batch: compiled + bf16 it is 2.8x faster than eager fp32 (315 -> 112 ms per
+    # 384 frames, RTX 5090). Only the training call uses the wrapper; eval keeps the plain module.
+    encoder_train = torch.compile(encoder) if torch.cuda.is_available() else encoder
     if args.arch == "recurrent" and args.compile_hier:
-        dyn.transformer.compile_stacks()
+        dyn.transformer.compile_stacks(cudagraphs=args.cudagraph_hier)
 
     # -----------------------
     # Reward head (optional)
@@ -1397,7 +1404,8 @@ def train(args):
         params += list(rew_head.parameters())
     if policy_head is not None:
         params += list(policy_head.parameters())
-    opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.weight_decay, betas=(0.9, 0.999))
+    opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=args.weight_decay, betas=(0.9, 0.999),
+                            fused=torch.cuda.is_available())
     use_amp = torch.cuda.is_available()
 
     # Initialize wandb
@@ -1441,7 +1449,7 @@ def train(args):
     step = 0
     start_epoch = 0
     ckpt_dir = Path(args.ckpt_dir)
-    if args.resume is not None:
+    if args.resume not in (None, "", "none"):  # "none": a fresh run (the default path may not exist)
         step, start_epoch = load_ckpt(Path(args.resume), dyn_model=dyn, rew_head=rew_head, policy_head=policy_head, opt=opt,
                                       rms_objects={"flow": rms_flow, "rew": rms_rew, "bc": rms_bc, "pred": rms_pred},
                                       strict=args.resume_strict)
@@ -1472,11 +1480,11 @@ def train(args):
                 frames, actions, act_mask, rewards, lang_emb = parse_batch(
                     batch, use_rewards=use_rewards, device=device)
 
-                # Frozen encoder -> packed spatial tokens z1
-                with torch.no_grad():
+                # Frozen encoder -> packed spatial tokens z1 (bf16, as the tokenizer was trained; fp32 cost ~2x)
+                with torch.no_grad(), autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp):
                     patches = temporal_patchify(frames, patch)  # (B,T,Np,Dp)
-                    z_btLd, _ = encoder(patches)                # (B,T,n_latents,d_b)
-                    z1 = pack_bottleneck_to_spatial(z_btLd, n_spatial=n_spatial, k=args.packing_factor)  # (B,T,Sz,Dz)
+                    z_btLd, _ = encoder_train(patches)          # (B,T,n_latents,d_b)
+                    z1 = pack_bottleneck_to_spatial(z_btLd, n_spatial=n_spatial, k=args.packing_factor).float()  # (B,T,Sz,Dz)
 
                 B = z1.shape[0]
                 B_self = int(round(args.self_fraction * B))
@@ -1491,6 +1499,8 @@ def train(args):
                 sync_rew = rew_head.no_sync() if (rew_head is not None and ddp and not do_step) else nullcontext()
                 sync_bc  = policy_head.no_sync() if (policy_head is not None and ddp and not do_step) else nullcontext()
 
+                if args.arch == "recurrent" and args.cudagraph_hier:
+                    torch.compiler.cudagraph_mark_step_begin()
                 with sync_dyn, sync_rew, sync_bc:
                     with autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp):
                         loss, aux = dynamics_pretrain_loss(
@@ -1529,7 +1539,8 @@ def train(args):
                     domain_ids = task_idx_to_domain_idx[emb_id_batch[:B_emp_local]]
                     domain_acc.update(flow_ps, domain_ids)
 
-                    if not torch.isfinite(loss):
+                    # Checked on log steps only: a per-step check is a host sync that stalls the GPU queue.
+                    if step % args.log_every == 0 and not torch.isfinite(loss):
                         raise RuntimeError(f"Non-finite loss at step {step}: loss={loss}")
 
                     loss_to_backprop = loss / grad_accum
@@ -1542,21 +1553,21 @@ def train(args):
                 if do_step:
                     _dyn = dyn.module if hasattr(dyn, "module") else dyn
                     clip_dyn = args.grad_clip_dyn if args.grad_clip_dyn > 0 else float('inf')
-                    grad_norm_dyn = float(torch.nn.utils.clip_grad_norm_(
+                    grad_norm_dyn = (torch.nn.utils.clip_grad_norm_(
                         _dyn.parameters(), max_norm=clip_dyn,
-                    ).item())
+                    ))  # tensor: read on log steps (no host sync)
                     if rew_head is not None:
                         _rew = rew_head.module if hasattr(rew_head, "module") else rew_head
                         clip_rew = args.grad_clip_rew if args.grad_clip_rew > 0 else float('inf')
-                        grad_norm_rew = float(torch.nn.utils.clip_grad_norm_(
+                        grad_norm_rew = (torch.nn.utils.clip_grad_norm_(
                             _rew.parameters(), max_norm=clip_rew,
-                        ).item())
+                        ))  # tensor: read on log steps (no host sync)
                     if policy_head is not None:
                         _bc = policy_head.module if hasattr(policy_head, "module") else policy_head
                         clip_bc = args.grad_clip_bc if args.grad_clip_bc > 0 else float('inf')
-                        grad_norm_bc = float(torch.nn.utils.clip_grad_norm_(
+                        grad_norm_bc = (torch.nn.utils.clip_grad_norm_(
                             _bc.parameters(), max_norm=clip_bc,
-                        ).item())
+                        ))  # tensor: read on log steps (no host sync)
                     grad_norm = (grad_norm_dyn ** 2 + grad_norm_rew ** 2 + grad_norm_bc ** 2) ** 0.5
 
                     # LR warmup measured from the resume point (see resume_step).
@@ -1735,10 +1746,10 @@ def train(args):
                             "stats/sigma_mean": float(aux["sigma_mean"].item()),
                             "stats/sigma_std": float(aux["sigma_std"].item()),
                             "stats/B_self": float(B_self),
-                            "stats/grad_norm": grad_norm,
-                            "stats/grad_norm_dyn": grad_norm_dyn,
-                            "stats/grad_norm_rew": grad_norm_rew,
-                            "stats/grad_norm_bc": grad_norm_bc,
+                            "stats/grad_norm": float(grad_norm),
+                            "stats/grad_norm_dyn": float(grad_norm_dyn),
+                            "stats/grad_norm_rew": float(grad_norm_rew),
+                            "stats/grad_norm_bc": float(grad_norm_bc),
                             "stats/weight_norm_dyn": weight_norm_dyn,
                             "stats/weight_norm_rew": weight_norm_rew,
                             "stats/weight_norm_bc": weight_norm_bc,
@@ -1769,7 +1780,7 @@ def train(args):
                         f"| flow_mse={aux['flow_mse'].item():.6f} "
                         f"| boot_mse={aux['bootstrap_mse'].item():.6f} "
                         f"| rew_ce={aux['loss_rew'].item():.6f} "
-                        f"| sigma={aux['sigma_mean'].item():.3f} | gnorm={grad_norm:.3f} | B_self={B_self}"
+                        f"| sigma={aux['sigma_mean'].item():.3f} | gnorm={float(grad_norm):.3f} | B_self={B_self}"
                     )
 
                 # Checkpointing
@@ -1894,6 +1905,8 @@ if __name__ == "__main__":
     p.add_argument("--unit_layers", type=int, default=1, help="recurrent: layers per level unit")
     p.add_argument("--head_layers", type=int, default=10, help="recurrent: layers of the per-frame denoising head")
     p.add_argument("--unit_mlp_ratio", type=float, default=1.0, help="recurrent: the units' MLP ratio (the head uses --mlp_ratio)")
+    p.add_argument("--cudagraph_hier", action="store_true",
+                   help="recurrent: CUDA graphs on the compiled wavefront step (helps long windows / small batches)")
     p.add_argument("--compile_hier", action=argparse.BooleanOptionalAction, default=True,
                    help="recurrent: torch.compile the units, the head and one scan step (speed only)")
     p.add_argument("--pred_weight", type=float, default=1.0, help="recurrent: weight of the per-level local prediction loss")
